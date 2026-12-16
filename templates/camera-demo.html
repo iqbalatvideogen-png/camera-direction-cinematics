@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Camera Demo - seven motivated moves on one scene</title>
+<style>
+  html, body { margin: 0; background: #111; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas#stage { max-width: 100vw; max-height: 100vh; display: block; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/*
+  One lighthouse island at dusk, seven camera moves, each labelled with its motivation:
+  hold, push-in, pull-out, crane, track, orbit, dolly zoom. Cuts vs continuous blends are marked.
+  Scene HTML contract: ?aspect=16:9|9:16, ?capture=1, window.__scene {duration, fps, width, height,
+  renderAt(t), ready, events, texts(t)}. Three.js renders into an offscreen WebGL canvas that is
+  composited onto #stage, then the 2D HUD is drawn on top. Every frame is a pure function of t.
+  ?hud=0 hides the labels (clean plate).
+*/
+import * as THREE from "three";
+
+const Q = new URLSearchParams(location.search);
+const PORTRAIT = Q.get("aspect") === "9:16";
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const HUD = Q.get("hud") !== "0";
+const FPS = 30;
+
+const stage = document.getElementById("stage");
+stage.width = W; stage.height = H;
+const ctx = stage.getContext("2d");
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, k) => a + (b - a) * k;
+const E = {
+  linear: (k) => k,
+  inOutCubic: (k) => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2,
+  inOutSine: (k) => -(Math.cos(Math.PI * k) - 1) / 2,
+  outQuart: (k) => 1 - Math.pow(1 - k, 4),
+  inOutQuint: (k) => k < 0.5 ? 16 * k ** 5 : 1 - Math.pow(-2 * k + 2, 5) / 2
+};
+const v3 = (x, y, z) => new THREE.Vector3(x, y, z);
+const lerpV = (a, b, k) => a.clone().lerp(b, k);
+// focal length (full-frame equivalent) <-> vertical field of view
+const fovFromMM = (mm) => 2 * Math.atan(12 / mm) * 180 / Math.PI;
+const mmFromFov = (fov) => 12 / Math.tan(fov * Math.PI / 360);
+
+// ---------- renderer ----------
+const gl = document.createElement("canvas");
+gl.width = W; gl.height = H;
+const renderer = new THREE.WebGLRenderer({ canvas: gl, antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+// dusk sky gradient as a background texture
+{
+  const c = document.createElement("canvas"); c.width = 8; c.height = 512;
+  const g = c.getContext("2d");
+  const gr = g.createLinearGradient(0, 0, 0, 512);
+  gr.addColorStop(0.0, "#1F2550"); gr.addColorStop(0.45, "#5B4E86");
+  gr.addColorStop(0.72, "#E58A5C"); gr.addColorStop(0.86, "#F6C27A"); gr.addColorStop(1.0, "#F6C27A");
+  g.fillStyle = gr; g.fillRect(0, 0, 8, 512);
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+  scene.background = tex;
+}
+scene.fog = new THREE.Fog(0xC98A78, 90, 330);
+
+const hemi = new THREE.HemisphereLight(0x9DB3D9, 0x3A2E2A, 0.9); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xFFB36B, 2.2);
+sun.position.set(-80, 40, -60); sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -60, right: 60, top: 60, bottom: -60, near: 1, far: 300 });
+scene.add(sun);
+
+const mat = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: 0.85, flatShading: true }, o));
+function add(mesh, x, y, z, shadow = true) { mesh.position.set(x, y, z); mesh.castShadow = shadow; mesh.receiveShadow = true; scene.add(mesh); return mesh; }
+
+// water
+const water = add(new THREE.Mesh(new THREE.CircleGeometry(600, 64), mat(0x2C4A6E, { roughness: 0.35, metalness: 0.1, flatShading: false })), 0, 0, 0, false);
+water.rotation.x = -Math.PI / 2;
+// sun glint path on the water (fixed strips)
+const glints = [];
+{
+  const rnd = mulberry32(7);
+  for (let i = 0; i < 70; i++) {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(1.6 + rnd() * 3, 0.18), new THREE.MeshBasicMaterial({ color: 0xF2B48A, transparent: true, opacity: 0.2, depthWrite: false }));
+    m.rotation.x = -Math.PI / 2;
+    const d = 20 + rnd() * 180;
+    m.position.set(-d * 0.8 + (rnd() - 0.5) * 18, 0.05, -d * 0.6 + (rnd() - 0.5) * 18);
+    m.userData.phase = rnd() * 6.28;
+    scene.add(m); glints.push(m);
+  }
+}
+// island
+add(new THREE.Mesh(new THREE.CylinderGeometry(14, 19, 8, 9), mat(0x6B5446)), 0, 4, 0);
+add(new THREE.Mesh(new THREE.CylinderGeometry(14.3, 14.3, 0.7, 9), mat(0x6F8F4A)), 0, 8.3, 0);
+add(new THREE.Mesh(new THREE.CylinderGeometry(6, 9, 3, 7), mat(0x5E4A3E)), 12, 1.5, 9);
+// lighthouse
+const LH = { x: 2, z: -1 };
+add(new THREE.Mesh(new THREE.CylinderGeometry(1.55, 2.3, 10, 16), mat(0xEDE6DA, { flatShading: false })), LH.x, 13.6, LH.z);
+for (const y of [11.2, 15.4]) add(new THREE.Mesh(new THREE.CylinderGeometry(lerp(2.3, 1.55, (y - 8.6) / 10) + 0.04, lerp(2.3, 1.55, (y - 8.6 + 1.2) / 10) + 0.04, 1.2, 16), mat(0xC2413B, { flatShading: false })), LH.x, y, LH.z);
+add(new THREE.Mesh(new THREE.CylinderGeometry(2.3, 2.3, 0.3, 16), mat(0x2B2B2B)), LH.x, 18.75, LH.z);
+const lampMat = new THREE.MeshStandardMaterial({ color: 0xFFE3A3, emissive: 0xFFC65A, emissiveIntensity: 2.2, roughness: 0.3 });
+add(new THREE.Mesh(new THREE.CylinderGeometry(1.25, 1.25, 1.8, 12), lampMat), LH.x, 19.8, LH.z, false);
+add(new THREE.Mesh(new THREE.ConeGeometry(1.65, 1.5, 12), mat(0xC2413B)), LH.x, 21.45, LH.z);
+const lampLight = new THREE.PointLight(0xFFC65A, 40, 60, 2); lampLight.position.set(LH.x, 19.8, LH.z); scene.add(lampLight);
+// rotating beam
+const beamGeo = new THREE.ConeGeometry(4.5, 60, 24, 1, true); beamGeo.translate(0, -30, 0); beamGeo.rotateZ(Math.PI / 2);
+const beam = new THREE.Mesh(beamGeo, new THREE.MeshBasicMaterial({ color: 0xFFE7B0, transparent: true, opacity: 0.13, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+const beamPivot = new THREE.Group(); beamPivot.position.set(LH.x, 19.8, LH.z); beamPivot.add(beam); scene.add(beamPivot);
+// keeper's house
+add(new THREE.Mesh(new THREE.BoxGeometry(5, 3, 3.6), mat(0xE2D5C0)), -6, 10.1, 4);
+const roof = add(new THREE.Mesh(new THREE.ConeGeometry(4.0, 2.2, 4), mat(0x3B3A44)), -6, 12.7, 4); roof.rotation.y = Math.PI / 4; roof.scale.set(1, 1, 0.75);
+const win = add(new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: 0xFFC872 })), -6, 10.2, 5.82, false);
+// rocks (seeded), some in the foreground for parallax
+const rocks = [];
+{
+  const rnd = mulberry32(42);
+  for (let i = 0; i < 26; i++) {
+    const r = 0.8 + rnd() * 2.6;
+    const m = add(new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), mat(rnd() > 0.5 ? 0x4E4440 : 0x5D514A)), 0, 0, 0);
+    const a = rnd() * Math.PI * 2, d = 19 + rnd() * 14;
+    m.position.set(Math.cos(a) * d, r * 0.35, Math.sin(a) * d);
+    m.rotation.set(rnd() * 3, rnd() * 3, rnd() * 3);
+    rocks.push(m);
+  }
+  for (let i = 0; i < 7; i++) {           // foreground stacks along the tracking line
+    const r = 0.5 + rnd() * 0.6;
+    const m = add(new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), mat(0x3E3633)), -40 + i * 15 + rnd() * 5, r * 0.3, 50 + rnd() * 3);
+    m.scale.y = 1.0 + rnd() * 0.5;
+  }
+}
+// sailboat
+const boat = new THREE.Group();
+{
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.9, 1.5), mat(0x7A3B2E)); hull.position.y = 0.45; hull.castShadow = true; boat.add(hull);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 5.2), mat(0x2A2A2A)); mast.position.set(0.3, 3.2, 0); boat.add(mast);
+  const shape = new THREE.Shape(); shape.moveTo(0, 0); shape.lineTo(0, 4.6); shape.lineTo(-2.6, 0); shape.lineTo(0, 0);
+  const sail = new THREE.Mesh(new THREE.ShapeGeometry(shape), new THREE.MeshStandardMaterial({ color: 0xF4EEE2, side: THREE.DoubleSide, roughness: 0.9 }));
+  sail.position.set(0.25, 1.0, 0); sail.castShadow = true; boat.add(sail);
+  scene.add(boat);
+}
+const boatX = (t) => -70 + t * 6.2;      // world x of the boat over global time
+const BOAT_Z = 30;
+
+// ---------- camera moves ----------
+const camera = new THREE.PerspectiveCamera(30, W / H, 0.1, 1000);
+const LAMP = v3(LH.x, 19.8, LH.z);
+const TOWER = v3(LH.x, 14.5, LH.z);
+const portraitWiden = (fov) => PORTRAIT ? 2 * Math.atan(Math.tan(fov * Math.PI / 360) * 2.2) * 180 / Math.PI : fov;
+
+// each move: {name, why, size, cut (how we enter), dur, ease, rig(k, t) -> {pos, target, mm}}
+const WIDE_POS = v3(46, 17, 64), WIDE_T = v3(0, 11, 0);
+const MOVES = [
+  { name: "Hold", why: "gravity: let the place speak", size: "Extreme wide", cut: "open", dur: 2.6, ease: "linear",
+    rig: (k) => ({ pos: WIDE_POS.clone().add(v3(0, Math.sin(k * 3.1) * 0.06, 0)), target: WIDE_T, mm: 35 }) },
+  { name: "Push-in", why: "significance: the light matters", size: "Wide to close-up", cut: "continuous", dur: 3.2, ease: "inOutCubic",
+    rig: (k, e) => {
+      // logarithmic distance easing: equal ratios per unit time feel like a steady approach
+      const dir = WIDE_POS.clone().sub(LAMP).normalize();
+      const d0 = WIDE_POS.distanceTo(LAMP), d1 = 16;
+      const d = d0 * Math.pow(d1 / d0, e);
+      const target = lerpV(WIDE_T, LAMP, E.outQuart(k));
+      return { pos: LAMP.clone().add(dir.multiplyScalar(d)).add(v3(0, lerp(0, -1.5, e), 0)), target, mm: lerp(35, 50, e) };
+    } },
+  { name: "Pull-out", why: "context and scale: how alone it is", size: "Close-up to extreme wide", cut: "continuous", dur: 3.2, ease: "inOutCubic",
+    rig: (k, e) => {
+      const startDir = WIDE_POS.clone().sub(LAMP).normalize();
+      const start = LAMP.clone().add(startDir.multiplyScalar(16)).add(v3(0, -1.5, 0));
+      const end = v3(80, 58, 120);
+      const d0 = 16, d1 = end.distanceTo(LAMP);
+      const dir = lerpV(start.clone().sub(LAMP).normalize(), end.clone().sub(LAMP).normalize(), e).normalize();
+      const d = d0 * Math.pow(d1 / d0, e);
+      return { pos: LAMP.clone().add(dir.multiplyScalar(d)), target: lerpV(LAMP, v3(0, 6, 0), e), mm: lerp(50, 28, e) };
+    } },
+  { name: "Crane up", why: "reveal: rise from the waterline", size: "Low wide to high wide", cut: "hard cut", dur: 3.4, ease: "inOutSine",
+    rig: (k, e) => ({ pos: v3(lerp(-44, -40, e), lerp(1.2, 34, e), lerp(18, 24, e)), target: v3(lerp(-8, 0, e), lerp(5, 13, e), lerp(2, 0, e)), mm: 28 }) },
+  { name: "Track", why: "journey: travel with the boat", size: "Medium wide, side-on", cut: "hard cut", dur: 3.2, ease: "linear",
+    rig: (k, e, t) => { const bx = boatX(t); return { pos: v3(bx - 1, 3.0, 56), target: v3(bx + 3, 2.6, BOAT_Z), mm: 40 }; } },
+  { name: "Orbit", why: "object study: see it from every side", size: "Medium", cut: "hard cut", dur: 3.4, ease: "inOutSine",
+    rig: (k, e) => { const a = lerp(0.35, 2.05, e); return { pos: v3(LH.x + Math.cos(a) * 34, 20, LH.z + Math.sin(a) * 34), target: v3(LH.x, 15, LH.z), mm: 40 }; } },
+  { name: "Dolly zoom", why: "unease: the world stretches behind it", size: "Medium (locked size)", cut: "hard cut", dur: 3.0, ease: "inOutCubic",
+    rig: (k, e) => {
+      // keep the tower the same height in frame: tan(fov/2) * distance = constant
+      const d = lerp(42, 100, e);
+      const base = 42 * Math.tan(fovFromMM(55) * Math.PI / 360);
+      const fov = 2 * Math.atan(base / d) * 180 / Math.PI;
+      const dir = v3(-0.55, 0.05, 1).normalize();
+      return { pos: TOWER.clone().add(dir.multiplyScalar(d)), target: TOWER, mm: mmFromFov(fov) };
+    } }
+];
+let acc = 0;
+for (const m of MOVES) { m.start = acc; acc += m.dur; m.end = acc; }
+const DURATION = acc;
+
+function cameraAt(t) {
+  const i = MOVES.findIndex(m => t < m.end);
+  const m = MOVES[i < 0 ? MOVES.length - 1 : i];
+  const k = clamp((t - m.start) / m.dur, 0, 1);
+  const e = E[m.ease](k);
+  const r = m.rig(k, e, t);
+  return Object.assign({ move: m, idx: MOVES.indexOf(m), k, e }, r);
+}
+
+// events: whoosh on hard cuts, low swell on crane and dolly zoom
+const EVENTS = [];
+MOVES.forEach((m, i) => {
+  if (m.cut === "hard cut") EVENTS.push({ t: +m.start.toFixed(3), sfx: "cut_whoosh", gain: 0.55 });
+  if (m.name === "Crane up" || m.name === "Dolly zoom") EVENTS.push({ t: +(m.start + 0.1).toFixed(3), sfx: "swell_low", gain: 0.6 });
+  if (m.name === "Push-in") EVENTS.push({ t: +(m.end - 0.4).toFixed(3), sfx: "soft_hit", gain: 0.5 });
+});
+
+// ---------- HUD ----------
+const INK = "#F7F1E6", DIM = "rgba(247,241,230,0.72)", ACC = "#FFB86B";
+const FONT = 'Inter, "Helvetica Neue", Helvetica, Arial, sans-serif';
+const MONO = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+const TEXTS = [];
+function text(s, x, y, size, color, weight = 700, font = FONT, align = "left") {
+  ctx.font = `${weight} ${size}px ${font}`; ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = "alphabetic";
+  ctx.fillText(s, x, y);
+  const w = ctx.measureText(s).width;
+  TEXTS.push({ text: s, x: align === "right" ? x - w : x, y: y - size, w, h: size * 1.25 });
+}
+
+function drawEaseGraph(x, y, w, h, cam) {
+  ctx.fillStyle = "rgba(12,14,28,0.55)"; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "rgba(247,241,230,0.25)"; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+  const pad = 22, gx = x + pad, gy = y + h - pad, gw = w - 2 * pad, gh = h - 2 * pad - 26;
+  ctx.strokeStyle = ACC; ctx.lineWidth = 4; ctx.beginPath();
+  for (let i = 0; i <= 60; i++) { const k = i / 60, v = E[cam.move.ease](k); const px = gx + k * gw, py = gy - v * gh; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); }
+  ctx.stroke();
+  ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(gx + cam.k * gw, gy - cam.e * gh, 9, 0, Math.PI * 2); ctx.fill();
+  text("ease: " + cam.move.ease, x + pad, y + 34, PORTRAIT ? 24 : 22, DIM, 600, MONO);
+}
+
+function drawHUD(t, cam) {
+  TEXTS.length = 0;
+  const m = cam.move;
+  const fadeIn = clamp((t - m.start) / 0.35, 0, 1);
+  // gradient scrims for legibility
+  let g = ctx.createLinearGradient(0, 0, 0, PORTRAIT ? 520 : 300);
+  g.addColorStop(0, "rgba(10,12,26,0.62)"); g.addColorStop(1, "rgba(10,12,26,0)");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, PORTRAIT ? 520 : 300);
+  g = ctx.createLinearGradient(0, H - (PORTRAIT ? 420 : 220), 0, H);
+  g.addColorStop(0, "rgba(10,12,26,0)"); g.addColorStop(1, "rgba(10,12,26,0.7)");
+  ctx.fillStyle = g; ctx.fillRect(0, H - (PORTRAIT ? 420 : 220), W, PORTRAIT ? 420 : 220);
+
+  const X = PORTRAIT ? 72 : 110, Y = PORTRAIT ? 230 : 150;
+  ctx.globalAlpha = fadeIn;
+  text(`MOVE ${cam.idx + 1} / ${MOVES.length}`, X, Y - (PORTRAIT ? 78 : 66), PORTRAIT ? 30 : 26, ACC, 800, MONO);
+  text(m.name, X, Y, PORTRAIT ? 96 : 84, INK, 850);
+  text(m.why, X, Y + (PORTRAIT ? 64 : 54), PORTRAIT ? 38 : 34, DIM, 500);
+  ctx.globalAlpha = 1;
+  // lens and shot data
+  const mm = Math.round(cam.mm);
+  const by = PORTRAIT ? 1630 : 985;
+  const items = [["shot", m.size], ["lens", mm + " mm"], ["entry", m.cut]];
+  if (PORTRAIT) {
+    items.forEach((it, i) => { text(it[0].toUpperCase(), X, by - 150 + i * 56, 26, ACC, 800, MONO); text(it[1], X + 150, by - 150 + i * 56, 32, INK, 650); });
+  } else {
+    let x = X;
+    items.forEach((it) => { text(it[0].toUpperCase(), x, by - 40, 22, ACC, 800, MONO); text(it[1], x, by, 32, INK, 650); x += it[1].length * 17 + 120; });
+  }
+  // easing graph
+  if (PORTRAIT) drawEaseGraph(W - 72 - 300, 360, 300, 210, cam); else drawEaseGraph(W - 110 - 330, 90, 330, 220, cam);
+  // timeline of moves
+  const tx = X, tw = W - 2 * X, ty = PORTRAIT ? 1690 : 1030;
+  MOVES.forEach((mv, i) => {
+    const x0 = tx + (mv.start / DURATION) * tw, x1 = tx + (mv.end / DURATION) * tw;
+    ctx.fillStyle = i < cam.idx ? "rgba(247,241,230,0.85)" : i === cam.idx ? ACC : "rgba(247,241,230,0.25)";
+    ctx.fillRect(x0 + 3, ty, (x1 - x0) - 6, 8);
+    if (mv.cut === "hard cut") { ctx.fillStyle = INK; ctx.fillRect(x0 - 1, ty - 10, 3, 28); }
+  });
+}
+
+// ---------- render ----------
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-6);
+  const cam = cameraAt(t);
+  camera.fov = portraitWiden(fovFromMM(cam.mm));
+  camera.aspect = W / H;
+  camera.position.copy(cam.pos);
+  camera.lookAt(cam.target);
+  camera.updateProjectionMatrix();
+  // world animation (pure functions of t)
+  beamPivot.rotation.y = t * 1.25;
+  boat.position.set(boatX(t), Math.sin(t * 2.1) * 0.12, BOAT_Z);
+  boat.rotation.z = Math.sin(t * 1.7) * 0.04;
+  for (const gm of glints) gm.material.opacity = 0.06 + 0.16 * (0.5 + 0.5 * Math.sin(t * 2.4 + gm.userData.phase));
+  win.material.color.setHex(0xFFC872);
+  renderer.render(scene, camera);
+  ctx.drawImage(gl, 0, 0, W, H);
+  // subtle vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.35)");
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  if (HUD) drawHUD(t, cam); else TEXTS.length = 0;
+}
+
+window.__scene = {
+  duration: DURATION, fps: FPS, width: W, height: H, renderAt, events: EVENTS,
+  texts: (t) => { renderAt(t); return TEXTS.slice(); },
+  moves: MOVES.map(m => ({ name: m.name, start: m.start, end: m.end, cut: m.cut, ease: m.ease })),
+  ready: Promise.resolve()
+};
+
+if (!Q.has("capture")) {
+  const t0 = performance.now();
+  const loop = (now) => { renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+} else renderAt(0);
+</script>
+</body>
+</html>
